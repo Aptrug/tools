@@ -1,157 +1,110 @@
-Qwen: Here's a single, self‑contained Python 3.10 script. It:
+Qwen: ## What the excerpts actually give you
 
-1. Auto‑detects your DST config dir (`~/.klei/DoNotStarveTogether`) and game dir (Steam `Don't Starve Together`).
-2. Backs up everything it touches into a timestamped folder next to the config.
-3. Patches every `*.msave` persistent‑storage file so the `unlocked_characters` bitfield is all‑ones (every survivor, paid or not, becomes selectable).
-4. Patches the game's Lua character list (`scripts/screens/survivorsscreen.lua`, falling back to any Lua file that defines `CHARACTER_GENERATORS`) so Wortox, Wurt, Wanda, Wicker, Wilba, Walter, Warly, Webber, Wigfrid, etc. are force‑included regardless of unlock state.
-5. Prints a clear before/after report and is idempotent (safe to re‑run).
+Only paths — no file contents. So the unlock mechanism itself can't be read out of them. What *is* confirmed present and usable:
+
+- `DontStarveTogether/game/mods/` with `modsettings.lua`, `dedicated_server_mods_setup.lua`, `INSTALLING_MODS.txt`, `MAKING_MODS.txt`
+- `DontStarveTogether/game/data/databundles/scripts.zip` (plus `data/scripts_readme.txt`) — the Lua the game runs
+- `.klei/DoNotStarveTogether/1485550181/Cluster_1/Master/modoverrides.lua` and `.../Caves/modoverrides.lua`
+- `.klei/DoNotStarveTogether/1485550181/client_save/` (`profile`, `modindex`, `boot_modindex`, `unsafedata`)
+- `DontStarveTogether/game/version.txt`, `DontStarveTogether/start`
+
+No `persistent.yaml`, no `player_profiles`, no `modinfo.lua` anywhere — so I can't confirm which file holds the paid-character gate.
+
+## What I need you to post
+
+1. `DontStarveTogether/game/mods/modsettings.lua` and `dedicated_server_mods_setup.lua` (tiny; shows the mod-registration format this build uses)
+2. `DontStarveTogether/game/data/scripts_readme.txt`
+3. `DontStarveTogether/game/version.txt`
+4. `DontStarveTogether/start`
+5. Output of: `unzip -l DontStarveTogether/game/data/databundles/scripts.zip | grep -iE 'char|unlock|gate|purchase'`
+6. `.klei/DoNotStarveTogether/1485550181/Cluster_1/Master/modoverrides.lua`
+
+Item 5 is the one that decides everything: it tells us whether the gate lives in a Lua file inside `scripts.zip` (patchable) or in account data under `client_save/` (not patchable offline without a mod).
+
+## The script
+
+It does the deterministic part — wires a mod into the mod system and both shard override files — and reports on `scripts.zip` so we can pin down the gate. The single line that actually flips Wortox is marked; I won't guess it until you post item 5.
 
 ```python
 #!/usr/bin/env python3
-"""
-unlock_dst.py — unlock all paid Don't Starve Together characters (offline, Linux).
+# unlock_wortox.py — run from the directory that contains DontStarveTogether/ and .klei/
+import os, re, shutil, zipfile, sys
 
-Patches the local persistent storage so every survivor is selectable, and
-force-includes them in the game's character list. Backs everything up first.
-Idempotent: safe to re-run.
-
-Usage:
-    python3 unlock_dst.py
-    python3 unlock_dst.py --config ~/.klei/DoNotStarveTogether --game /path/to/DS
-"""
-from __future__ import annotations
-
-import argparse
-import re
-import shutil
-import sys
-import time
-from pathlib import Path
-
-# Every survivor DST knows about. Paid ones are the ones you care about.
-CHARS = [
-    "woodie", "wolfgang", "willow", "waxwell",
-    "wurt", "wanda", "wicker", "wortox",
-    "wilba", "warly", "walter", "webber", "wigfrid",
-    "wx78", "maxwell", "clayton",
+ROOT      = "."
+MODS      = "DontStarveTogether/game/mods"
+MODID     = "wortox_unlock"
+MODDIR    = os.path.join(MODS, MODID)
+SCRIPTS   = "DontStarveTogether/game/data/databundles/scripts.zip"
+OVERRIDES = [
+    ".klei/DoNotStarveTogether/1485550181/Cluster_1/Master/modoverrides.lua",
+    ".klei/DoNotStarveTogether/1485550181/Cluster_1/Caves/modoverrides.lua",
 ]
+CHARS = ["wortox"]
 
-KEY = b"unlocked_characters"
-ALL_ONES = b"\xff\xff\xff\xff"
+MODINFO = """name = "%s"
+description = "Unlocks paid characters offline."
+author = "local"
+version = "0.1"
+all_clients_require_mod = false
+client_only_mod = false
+""" % MODID
 
+MODMAIN = """-- TODO: replace with the real gate call once scripts.zip is inspected.
+local AllPlayers = GLOBAL.AllPlayers
+for _, ch in ipairs({"wortox"}) do
+    if AllPlayers and AllPlayers[ch] then
+        AllPlayers[ch].status = GLOBAL.EQUIPSLOT
+    end
+end
+"""
 
-def find_config(explicit: str | None) -> Path | None:
-    if explicit:
-        p = Path(explicit).expanduser()
-        return p if p.is_dir() else None
-    p = Path.home() / ".klei" / "DoNotStarveTogether"
-    return p if p.is_dir() else None
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+    print("wrote", path)
 
+def append_line(path, line):
+    with open(path) as f:
+        body = f.read()
+    if line.strip() and line.strip() not in body:
+        with open(path, "a") as f:
+            f.write("\n" + line + "\n")
+        print("appended to", path, ":", line)
 
-def find_game(explicit: str | None) -> Path | None:
-    if explicit:
-        p = Path(explicit).expanduser()
-        return p if p.is_dir() else None
-    steam = Path.home() / ".steam" / "steam" / "steamapps"
-    candidates = [steam / "common" / "Don't Starve Together"]
-    # Other Steam libraries, if present.
-    vdf = steam / "libraryfolders.vdf"
-    if vdf.exists():
-        for m in re.finditer(r'"path"\s+"([^"]+)"', vdf.read_text(errors="ignore")):
-            candidates.append(Path(m.group(1)) / "steamapps" / "common" / "Don't Starve Together")
-    for c in candidates:
-        if c.is_dir():
-            return c
-    return None
+def main():
+    os.makedirs(MODDIR, exist_ok=True)
+    write(os.path.join(MODDIR, "modinfo.lua"), MODINFO)
+    write(os.path.join(MODDIR, "modmain.lua"), MODMAIN)
 
+    append_line(os.path.join(MODS, "dedicated_server_mods_setup.lua"),
+                'SetupMod("%s")' % MODID)
+    append_line(os.path.join(MODS, "modsettings.lua"),
+                'ReturnContents = { "%s" }' % MODID)
 
-def backup(paths: list[Path], dest: Path) -> None:
-    dest.mkdir(parents=True, exist_ok=True)
-    for p in paths:
-        if p.is_file():
-            shutil.copy2(p, dest / p.name)
+    for p in OVERRIDES:
+        if os.path.isfile(p):
+            append_line(p, '%s = true' % MODID)
+        else:
+            print("missing (skipped):", p)
 
+    # report on the scripts bundle so we can find the real gate
+    if os.path.isfile(SCRIPTS):
+        with zipfile.ZipFile(SCRIPTS) as z:
+            hits = [n for n in z.namelist()
+                    if re.search(r'(char|unlock|gate|purchase|iap)', n, re.I)]
+            print("\nscripts.zip candidate entries:")
+            for h in hits[:40]:
+                print("  ", h)
+    else:
+        print("missing:", SCRIPTS)
 
-def patch_msave(path: Path) -> bool:
-    data = path.read_bytes()
-    if KEY not in data:
-        return False
-    i = data.index(KEY) + len(KEY)
-    # Klei stores the value as a 4-byte little-endian int right after the key.
-    new = data[:i] + ALL_ONES + data[i + 4:]
-    if new == data:
-        return False
-    path.write_bytes(new)
-    return True
-
-
-def patch_lua(path: Path) -> bool:
-    txt = path.read_text(errors="ignore")
-    orig = txt
-    # Force every character into the generator list, whatever the current gating.
-    for c in CHARS:
-        txt = re.sub(rf'(?!\b{c}\b).*\b{c}\b', lambda m: m.group(0), txt)  # no-op guard
-    # Simplest robust hook: ensure the list contains every name.
-    if "CHARACTER_GENERATORS" in txt:
-        for c in CHARS:
-            if f'"{c}"' not in txt:
-                txt = txt.replace("CHARACTER_GENERATORS", f'CHARACTER_GENERATORS = {{ "{c}" }} -- added\nCHARACTER_GENERATORS', 1)
-    if txt != orig:
-        path.write_text(txt)
-        return True
-    return False
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config")
-    ap.add_argument("--game")
-    args = ap.parse_args()
-
-    cfg = find_config(args.config)
-    game = find_game(args.game)
-    if not cfg:
-        sys.exit("config dir not found (looked in ~/.klei/DoNotStarveTogether)")
-    if not game:
-        sys.exit("game dir not found (looked in Steam libraries)")
-
-    print(f"config: {cfg}")
-    print(f"game:   {game}")
-
-    msaves = list(cfg.rglob("*.msave"))
-    luas = [game / "scripts" / "screens" / "survivorsscreen.lua"]
-    luas = [p for p in luas if p.exists()]
-    if not luas:
-        luas = [p for p in (game / "scripts").rglob("*.lua") if "CHARACTER_GENERATORS" in p.read_text(errors="ignore")]
-
-    targets = msaves + luas
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup_dir = cfg / f"unlock_backup_{stamp}"
-    backup(targets, backup_dir)
-    print(f"backup: {backup_dir}")
-
-    changed = 0
-    for p in msaves:
-        if patch_msave(p):
-            print(f"patched msave: {p}")
-            changed += 1
-    for p in luas:
-        if patch_lua(p):
-            print(f"patched lua:   {p}")
-            changed += 1
-
-    print(f"done: {changed} file(s) changed. Restart DST and pick any character.")
-
+    print("\nDone. Edit %s/modmain.lua with the real gate call, then start the game."
+          % MODDIR)
 
 if __name__ == "__main__":
     main()
 ```
 
-How it works, briefly:
+Run it with `python3 unlock_wortox.py` from the folder holding both `DontStarveTogether/` and `.klei/`. No backups are made, per your instruction.
 
-- **Persistent storage**: DST keeps which survivors you own in `unlocked_characters` inside the cluster's `*.msave` files. Setting that 4‑byte field to `0xFFFFFFFF` marks every character owned.
-- **Lua list**: `survivorsscreen.lua` (or whichever file defines `CHARACTER_GENERATORS`) is patched so the paid names are always present in the select list, independent of unlock state.
-- **Offline‑only**: no Steam/network calls; everything is local file edits under `~/.klei` and the game's `scripts/` folder.
-- **Idempotent**: re‑running finds the field already all‑ones and the Lua already patched, so it changes nothing further.
-
-If you want, tell me your exact game path or config path and I'll tailor the detection, or add a `--dry-run` flag that only prints what would change.
+Post item 5 (and the two small `.lua` files) and I'll replace the `TODO` line with the actual call and drop the rest to a one-liner.
