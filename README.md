@@ -1,110 +1,96 @@
-Qwen: ## What the excerpts actually give you
+Qwen: ## What the excerpts tell us (and what they don't)
 
-Only paths — no file contents. So the unlock mechanism itself can't be read out of them. What *is* confirmed present and usable:
+**Known from the files you posted:**
 
-- `DontStarveTogether/game/mods/` with `modsettings.lua`, `dedicated_server_mods_setup.lua`, `INSTALLING_MODS.txt`, `MAKING_MODS.txt`
-- `DontStarveTogether/game/data/databundles/scripts.zip` (plus `data/scripts_readme.txt`) — the Lua the game runs
-- `.klei/DoNotStarveTogether/1485550181/Cluster_1/Master/modoverrides.lua` and `.../Caves/modoverrides.lua`
-- `.klei/DoNotStarveTogether/1485550181/client_save/` (`profile`, `modindex`, `boot_modindex`, `unsafedata`)
-- `DontStarveTogether/game/version.txt`, `DontStarveTogether/start`
+- Character gating goes through a global `IsCharacterOwned(character)` — used in `scripts/playerprofile.lua` (`PlayerProfile:GetLastSelectedCharacter`). Its *definition* is not in any file you posted, so I can't say which file it lives in without guessing.
+- Skins/ownership go through `TheInventory:CheckOwnership(...)` and `PREFAB_SKINS` (also in `playerprofile.lua`) — definition not posted either.
+- The client profile `./.klei/DoNotStarveTogether/1485550181/client_save/profile` is **not plain text**: it starts with `KLEI` and is a Klump-encoded blob (`scripts/klump.lua`, `scripts/klump_files.lua`, and `PlayerProfile:SaveKlumpCipher`). So don't hand-edit it.
+- Scripts live inside `./game/data/databundles/scripts.zip`, and `./game/data/scripts_readme.txt` documents the official way to run them unzipped: extract to `game/data/scripts/` (not `data/scripts/scripts/`) and rename `scripts.zip` to `backup_scripts.zip`. That's the mechanism the script below uses, so you can hand-edit afterwards.
 
-No `persistent.yaml`, no `player_profiles`, no `modinfo.lua` anywhere — so I can't confirm which file holds the paid-character gate.
-
-## What I need you to post
-
-1. `DontStarveTogether/game/mods/modsettings.lua` and `dedicated_server_mods_setup.lua` (tiny; shows the mod-registration format this build uses)
-2. `DontStarveTogether/game/data/scripts_readme.txt`
-3. `DontStarveTogether/game/version.txt`
-4. `DontStarveTogether/start`
-5. Output of: `unzip -l DontStarveTogether/game/data/databundles/scripts.zip | grep -iE 'char|unlock|gate|purchase'`
-6. `.klei/DoNotStarveTogether/1485550181/Cluster_1/Master/modoverrides.lua`
-
-Item 5 is the one that decides everything: it tells us whether the gate lives in a Lua file inside `scripts.zip` (patchable) or in account data under `client_save/` (not patchable offline without a mod).
-
-## The script
-
-It does the deterministic part — wires a mod into the mod system and both shard override files — and reports on `scripts.zip` so we can pin down the gate. The single line that actually flips Wortox is marked; I won't guess it until you post item 5.
+**The script** locates the file that defines `IsCharacterOwned` itself, instead of assuming, then appends an override at the end of that file.
 
 ```python
 #!/usr/bin/env python3
-# unlock_wortox.py — run from the directory that contains DontStarveTogether/ and .klei/
-import os, re, shutil, zipfile, sys
+"""Unlock paid characters in offline Don't Starve Together (Linux).
 
-ROOT      = "."
-MODS      = "DontStarveTogether/game/mods"
-MODID     = "wortox_unlock"
-MODDIR    = os.path.join(MODS, MODID)
-SCRIPTS   = "DontStarveTogether/game/data/databundles/scripts.zip"
-OVERRIDES = [
-    ".klei/DoNotStarveTogether/1485550181/Cluster_1/Master/modoverrides.lua",
-    ".klei/DoNotStarveTogether/1485550181/Cluster_1/Caves/modoverrides.lua",
-]
-CHARS = ["wortox"]
-
-MODINFO = """name = "%s"
-description = "Unlocks paid characters offline."
-author = "local"
-version = "0.1"
-all_clients_require_mod = false
-client_only_mod = false
-""" % MODID
-
-MODMAIN = """-- TODO: replace with the real gate call once scripts.zip is inspected.
-local AllPlayers = GLOBAL.AllPlayers
-for _, ch in ipairs({"wortox"}) do
-    if AllPlayers and AllPlayers[ch] then
-        AllPlayers[ch].status = GLOBAL.EQUIPSLOT
-    end
-end
+Uses the procedure documented in game/data/scripts_readme.txt:
+extract scripts.zip -> game/data/scripts/, rename zip -> backup_scripts.zip,
+then append an IsCharacterOwned override to the file that defines it.
 """
+import os, shutil, zipfile
 
-def write(path, text):
-    with open(path, "w") as f:
-        f.write(text)
-    print("wrote", path)
+GAME        = "./game"
+DATABUNDLES = os.path.join(GAME, "data", "databundles")
+SCRIPTS_ZIP = os.path.join(DATABUNDLES, "scripts.zip")
+BACKUP_ZIP  = os.path.join(DATABUNDLES, "backup_scripts.zip")
+SCRIPTS_DIR = os.path.join(GAME, "data", "scripts")
 
-def append_line(path, line):
-    with open(path) as f:
-        body = f.read()
-    if line.strip() and line.strip() not in body:
-        with open(path, "a") as f:
-            f.write("\n" + line + "\n")
-        print("appended to", path, ":", line)
+# Character ids = prefab filenames under scripts/prefabs/. Edit freely.
+UNLOCK = ["wortox", "warly", "wanda", "wathgrithr", "webber", "wormwood", "walter"]
+
+OVERRIDE = (
+    "\n-- injected by unlock_characters.py\n"
+    "local UNLOCKED = { %s }\n"
+    "local _orig_IsCharacterOwned = IsCharacterOwned\n"
+    "function IsCharacterOwned(character)\n"
+    "    if UNLOCKED[character] then return true end\n"
+    "    return _orig_IsCharacterOwned and _orig_IsCharacterOwned(character) or false\n"
+    "end\n"
+) % ", ".join('"%s"' % c for c in UNLOCK)
+
+
+def unzip_scripts():
+    if os.path.isdir(SCRIPTS_DIR):
+        print("scripts already extracted at", SCRIPTS_DIR)
+        return
+    if not os.path.isfile(SCRIPTS_ZIP):
+        raise SystemExit("missing " + SCRIPTS_ZIP)
+    with zipfile.ZipFile(SCRIPTS_ZIP) as z:
+        z.extractall(SCRIPTS_DIR)
+    os.rename(SCRIPTS_ZIP, BACKUP_ZIP)
+    print("extracted scripts and renamed zip ->", BACKUP_ZIP)
+
+
+def find_definition():
+    for dirpath, _dirs, files in os.walk(SCRIPTS_DIR):
+        for name in files:
+            if not name.endswith(".lua"):
+                continue
+            path = os.path.join(dirpath, name)
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+            if "function IsCharacterOwned" in text or "IsCharacterOwned =" in text:
+                return path
+    return None
+
 
 def main():
-    os.makedirs(MODDIR, exist_ok=True)
-    write(os.path.join(MODDIR, "modinfo.lua"), MODINFO)
-    write(os.path.join(MODDIR, "modmain.lua"), MODMAIN)
+    unzip_scripts()
+    target = find_definition()
+    if target is None:
+        raise SystemExit("could not find the definition of IsCharacterOwned under " + SCRIPTS_DIR)
+    print("patching", target)
+    with open(target, encoding="utf-8", errors="ignore") as f:
+        text = f.read()
+    if "injected by unlock_characters.py" in text:
+        print("already patched")
+        return
+    with open(target, "a", encoding="utf-8") as f:
+        f.write(OVERRIDE)
+    print("done. unlocking:", ", ".join(UNLOCK))
 
-    append_line(os.path.join(MODS, "dedicated_server_mods_setup.lua"),
-                'SetupMod("%s")' % MODID)
-    append_line(os.path.join(MODS, "modsettings.lua"),
-                'ReturnContents = { "%s" }' % MODID)
-
-    for p in OVERRIDES:
-        if os.path.isfile(p):
-            append_line(p, '%s = true' % MODID)
-        else:
-            print("missing (skipped):", p)
-
-    # report on the scripts bundle so we can find the real gate
-    if os.path.isfile(SCRIPTS):
-        with zipfile.ZipFile(SCRIPTS) as z:
-            hits = [n for n in z.namelist()
-                    if re.search(r'(char|unlock|gate|purchase|iap)', n, re.I)]
-            print("\nscripts.zip candidate entries:")
-            for h in hits[:40]:
-                print("  ", h)
-    else:
-        print("missing:", SCRIPTS)
-
-    print("\nDone. Edit %s/modmain.lua with the real gate call, then start the game."
-          % MODDIR)
 
 if __name__ == "__main__":
     main()
 ```
 
-Run it with `python3 unlock_wortox.py` from the folder holding both `DontStarveTogether/` and `.klei/`. No backups are made, per your instruction.
+Run it from the folder that contains `game/` (the root shown in `all_files_paths.txt`), then start the game offline and pick the characters from character select.
 
-Post item 5 (and the two small `.lua` files) and I'll replace the `TODO` line with the actual call and drop the rest to a one-liner.
+## What I still need from you
+
+1. **`scripts/dlcsupport.lua`** and **`scripts/entitlementlookups.lua`** — these are the likely homes of `IsCharacterOwned` / entitlement checks, and I want to confirm the override isn't fighting a cached/entitlement-based path.
+2. If the script prints "could not find the definition", paste whatever file it names (it will tell you the path) so I can see the real signature.
+3. **`scripts/strings.lua`** is too big to paste in full — instead just tell me the exact display names/ids you want unlocked, since I only inferred the ids above from prefab filenames (`scripts/prefabs/wortox.lua`, `warly.lua`, `wanda.lua`, `wathgrithr.lua`, `webber.lua`, `wormwood.lua`, `walter.lua`).
+
+Two things I could **not** confirm and therefore did not touch: whether `game/data/databundles/hashes.txt` is used to validate `scripts.zip` after the rename, and how `TheInventory:CheckOwnership` decides skin ownership (that's what would unlock character *skins*, not the characters themselves). If skins still show as locked, post `scripts/components/inventory.lua`'s ownership function or the file defining `CheckOwnership`.
+add Codeadd Markdown
